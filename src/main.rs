@@ -78,6 +78,11 @@ extern "system" {
     fn DestroyMenu(menu: HMENU) -> BOOL;
     fn TrackPopupMenu(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, hwnd: HWND, rect: *const RECT) -> u32;
     fn GetCursorPos(point: *mut POINT) -> BOOL;
+    fn GetForegroundWindow() -> HWND;
+    fn SetWinEventHook(event_min: DWORD, event_max: DWORD, module: HINSTANCE,
+        callback: Option<unsafe extern "system" fn(HANDLE, DWORD, HWND, i32, i32, DWORD, DWORD)>,
+        process_id: DWORD, thread_id: DWORD, flags: DWORD) -> HANDLE;
+    fn UnhookWinEvent(hook: HANDLE) -> BOOL;
     fn SetForegroundWindow(hwnd: HWND) -> BOOL;
 }
 #[link(name = "kernel32")]
@@ -103,6 +108,8 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_CONTEXTMENU: u32 = 0x007b;
 const WM_TRAY: u32 = 0x8001;
+const EVENT_SYSTEM_FOREGROUND: DWORD = 0x0003;
+const WINEVENT_SKIPOWNPROCESS: DWORD = 0x0002;
 const ABM_GETSTATE: DWORD = 4;
 const ABM_SETSTATE: DWORD = 10;
 const ABS_AUTOHIDE: usize = 1;
@@ -114,6 +121,11 @@ const NIM_DELETE: DWORD = 2;
 static mut AUTOHIDE_ORIGINAL: Option<bool> = None;
 static mut TASKBAR_CREATED: u32 = 0;
 static mut APP_ICON: HICON = null_mut();
+static mut LAST_FOREGROUND: HWND = null_mut();
+static mut WAS_FULLSCREEN: bool = false;
+static mut REASSERT_PENDING: bool = false;
+static mut FOREGROUND_EVENT_PENDING: bool = false;
+static mut FOREGROUND_HOOK: HANDLE = null_mut();
 
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() }
 
@@ -130,7 +142,10 @@ unsafe fn set_autohide(enabled: bool) -> bool {
     bar.hWnd = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
     if bar.hWnd.is_null() { return false; }
     bar.lParam = next as isize;
-    SHAppBarMessage(ABM_SETSTATE, &mut bar) != 0
+    // ABM_SETSTATE always reports TRUE, so verify the configuration after the
+    // request instead of treating the return value as proof that it applied.
+    SHAppBarMessage(ABM_SETSTATE, &mut bar);
+    (current_state() & ABS_AUTOHIDE != 0) == enabled
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AutoHideAction { Keep, Enable, Restore(bool) }
@@ -143,6 +158,42 @@ fn auto_hide_action(fullscreen: bool, enabled: bool, original: Option<bool>) -> 
             _ => AutoHideAction::Keep,
         }
     }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReassertAction { Keep, DeferUntilCursorLeaves, Reassert }
+fn activation_changed(was_fullscreen: bool, foreground_changed: bool, event_pending: bool) -> bool {
+    event_pending || !was_fullscreen || foreground_changed
+}
+fn reassert_action(fullscreen: bool, activation_changed: bool, pending: bool, cursor_on_taskbar: bool) -> ReassertAction {
+    if !fullscreen { return ReassertAction::Keep; }
+    if !activation_changed && !pending { return ReassertAction::Keep; }
+    if cursor_on_taskbar { ReassertAction::DeferUntilCursorLeaves } else { ReassertAction::Reassert }
+}
+struct CursorTaskbarCheck { point: POINT, found: bool }
+unsafe extern "system" fn find_taskbar_under_cursor(hwnd: HWND, param: LPARAM) -> BOOL {
+    let check = &mut *(param as *mut CursorTaskbarCheck);
+    let mut class = [0u16; 128];
+    let count = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+    let class_name = String::from_utf16_lossy(&class[..count.max(0) as usize]);
+    if !matches!(class_name.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") { return 1; }
+    let mut bounds: RECT = zeroed();
+    if GetWindowRect(hwnd, &mut bounds) == 0 { return 1; }
+    if check.point.x >= bounds.left && check.point.x < bounds.right
+        && check.point.y >= bounds.top && check.point.y < bounds.bottom {
+        check.found = true;
+        return 0;
+    }
+    1
+}
+unsafe fn cursor_on_taskbar() -> bool {
+    let mut check = CursorTaskbarCheck { point: POINT::default(), found: false };
+    if GetCursorPos(&mut check.point) == 0 { return false; }
+    EnumWindows(Some(find_taskbar_under_cursor), &mut check as *mut _ as LPARAM);
+    check.found
+}
+unsafe extern "system" fn on_foreground_event(_hook: HANDLE, event: DWORD, _hwnd: HWND,
+    _object: i32, _child: i32, _thread: DWORD, _time: DWORD) {
+    if event == EVENT_SYSTEM_FOREGROUND { FOREGROUND_EVENT_PENDING = true; }
 }
 unsafe fn restore() {
     if let Some(original) = AUTOHIDE_ORIGINAL {
@@ -246,13 +297,33 @@ unsafe fn update_state() {
         if original.is_none() {
             AUTOHIDE_ORIGINAL = Some(enabled);
         }
-        // Reconcile on every scan so a missed minimize/restore transition
-        // cannot leave auto-hide disabled after the window is restored.
+        // Reconcile the setting on every scan. Explorer can retain its
+        // expanded taskbar interaction state after a taskbar-button restore,
+        // even while ABM_GETSTATE reports that auto-hide is enabled.
         if auto_hide_action(true, enabled, AUTOHIDE_ORIGINAL) == AutoHideAction::Enable {
             set_autohide(true);
         }
+        let foreground = GetForegroundWindow();
+        let activation_changed = activation_changed(WAS_FULLSCREEN,
+            !LAST_FOREGROUND.is_null() && foreground != LAST_FOREGROUND,
+            FOREGROUND_EVENT_PENDING);
+        let check_cursor = activation_changed || REASSERT_PENDING;
+        match reassert_action(true, activation_changed, REASSERT_PENDING, check_cursor && cursor_on_taskbar()) {
+            ReassertAction::Keep => {}
+            ReassertAction::DeferUntilCursorLeaves => REASSERT_PENDING = true,
+            ReassertAction::Reassert => {
+                REASSERT_PENDING = !set_autohide(true);
+            }
+        }
+        LAST_FOREGROUND = foreground;
+        WAS_FULLSCREEN = true;
+        FOREGROUND_EVENT_PENDING = false;
     } else {
         restore();
+        REASSERT_PENDING = false;
+        WAS_FULLSCREEN = false;
+        LAST_FOREGROUND = GetForegroundWindow();
+        FOREGROUND_EVENT_PENDING = false;
     }
 }
 unsafe fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -291,6 +362,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ENDSESSION => { if wp != 0 { restore(); } 0 }
         WM_DESTROY => {
             KillTimer(hwnd, 1);
+            if !FOREGROUND_HOOK.is_null() {
+                UnhookWinEvent(FOREGROUND_HOOK);
+                FOREGROUND_HOOK = null_mut();
+            }
             restore();
             let mut data = notify_data(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &mut data);
@@ -321,6 +396,10 @@ fn main() {
         if hwnd.is_null() { CloseHandle(mutex); return; }
         TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         add_icon(hwnd);
+        // Foreground events catch a minimize/restore pair that can finish
+        // between the 500 ms window scans and leave both sampled states equal.
+        FOREGROUND_HOOK = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            null_mut(), Some(on_foreground_event), 0, 0, WINEVENT_SKIPOWNPROCESS);
         SetTimer(hwnd, 1, 500, null());
         update_state();
         let mut msg: MSG = zeroed();
@@ -376,6 +455,40 @@ mod tests {
         assert_eq!(auto_hide_action(false, true, Some(false)), AutoHideAction::Restore(false));
         assert_eq!(auto_hide_action(false, true, Some(true)), AutoHideAction::Keep);
         assert_eq!(auto_hide_action(false, false, Some(false)), AutoHideAction::Keep);
+    }
+
+    #[test]
+    fn taskbar_restore_reasserts_auto_hide_after_cursor_leaves() {
+        assert_eq!(
+            reassert_action(true, true, false, true),
+            ReassertAction::DeferUntilCursorLeaves
+        );
+        assert_eq!(
+            reassert_action(true, false, true, true),
+            ReassertAction::DeferUntilCursorLeaves
+        );
+        assert_eq!(
+            reassert_action(true, false, true, false),
+            ReassertAction::Reassert
+        );
+        assert_eq!(
+            reassert_action(true, false, false, false),
+            ReassertAction::Keep
+        );
+    }
+
+    #[test]
+    fn reassert_is_cleared_when_no_large_window_remains() {
+        assert_eq!(
+            reassert_action(false, false, true, false),
+            ReassertAction::Keep
+        );
+    }
+
+    #[test]
+    fn foreground_event_catches_same_window_restore_between_scans() {
+        assert!(!activation_changed(true, false, false));
+        assert!(activation_changed(true, false, true));
     }
 
 }
