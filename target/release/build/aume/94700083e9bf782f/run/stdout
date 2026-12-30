@@ -1,3 +1,0 @@
-cargo:rerun-if-changed=assets/aume.ico
-cargo:rustc-link-arg=C:\Users\22809\Desktop\Aume\target\release\build\aume/94700083e9bf782f\out\aume.o
-cargo:rustc-link-search=native=C:\Users\22809\Desktop\Aume\target\release\build\aume/94700083e9bf782f\out

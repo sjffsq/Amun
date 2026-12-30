@@ -108,8 +108,10 @@ const ABM_SETSTATE: DWORD = 10;
 const ABS_AUTOHIDE: usize = 1;
 const NIM_ADD: DWORD = 0;
 const NIM_DELETE: DWORD = 2;
-static mut CHANGED_AUTOHIDE: bool = false;
-static mut FULLSCREEN_PREVIOUS: bool = false;
+// Remember the taskbar setting from before Aume began controlling it. Keeping
+// this snapshot lets the periodic scan re-apply auto-hide after a missed window
+// transition while still restoring the user's original setting afterwards.
+static mut AUTOHIDE_ORIGINAL: Option<bool> = None;
 static mut TASKBAR_CREATED: u32 = 0;
 static mut APP_ICON: HICON = null_mut();
 
@@ -130,10 +132,33 @@ unsafe fn set_autohide(enabled: bool) -> bool {
     bar.lParam = next as isize;
     SHAppBarMessage(ABM_SETSTATE, &mut bar) != 0
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoHideAction { Keep, Enable, Restore(bool) }
+fn auto_hide_action(fullscreen: bool, enabled: bool, original: Option<bool>) -> AutoHideAction {
+    if fullscreen {
+        // Re-submit the state even when it is already enabled. Explorer can
+        // leave the bar revealed while a taskbar click restores a window, and
+        // the repeated appbar request lets it settle back into auto-hide.
+        AutoHideAction::Enable
+    } else {
+        match original {
+            Some(original) if enabled != original => AutoHideAction::Restore(original),
+            _ => AutoHideAction::Keep,
+        }
+    }
+}
 unsafe fn restore() {
-    if CHANGED_AUTOHIDE {
-        // Preserve other taskbar state flags, only undo the bit we changed.
-        if set_autohide(false) { CHANGED_AUTOHIDE = false; }
+    if let Some(original) = AUTOHIDE_ORIGINAL {
+        let currently_enabled = current_state() & ABS_AUTOHIDE != 0;
+        // Preserve other taskbar state flags, and keep retrying if Windows
+        // temporarily refuses the request.
+        match auto_hide_action(false, currently_enabled, Some(original)) {
+            AutoHideAction::Restore(enabled) => {
+                if set_autohide(enabled) { AUTOHIDE_ORIGINAL = None; }
+            }
+            AutoHideAction::Keep => AUTOHIDE_ORIGINAL = None,
+            AutoHideAction::Enable => unreachable!(),
+        }
     }
 }
 // EnumWindows supplies top-level windows in Z order. Keep the rectangles of
@@ -217,12 +242,22 @@ unsafe fn is_any_fullscreen() -> bool {
 }
 unsafe fn update_state() {
     let fullscreen = is_any_fullscreen();
-    if fullscreen && !FULLSCREEN_PREVIOUS {
-        if current_state() & ABS_AUTOHIDE == 0 {
-            CHANGED_AUTOHIDE = set_autohide(true);
+    let state = current_state();
+    let enabled = state & ABS_AUTOHIDE != 0;
+    let original = AUTOHIDE_ORIGINAL;
+    if fullscreen {
+        if original.is_none() {
+            AUTOHIDE_ORIGINAL = Some(enabled);
         }
-    } else if !fullscreen && (FULLSCREEN_PREVIOUS || CHANGED_AUTOHIDE) { restore(); }
-    FULLSCREEN_PREVIOUS = fullscreen;
+        // Reconcile on every scan. A minimize/restore cycle can happen between
+        // timer ticks, so relying on a false-to-true edge can leave auto-hide
+        // disabled indefinitely after the window has been restored.
+        if auto_hide_action(true, enabled, AUTOHIDE_ORIGINAL) == AutoHideAction::Enable {
+            set_autohide(true);
+        }
+    } else {
+        restore();
+    }
 }
 unsafe fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut data: NOTIFYICONDATAW = zeroed();
@@ -332,6 +367,19 @@ mod tests {
         assert!(!qualifies_as_visible_large_window(true, screen, maximized, &[maximized]));
         assert!(qualifies_as_visible_large_window(true, screen, maximized, &[rect(0, 0, 600, 792)]));
         assert!(!qualifies_as_visible_large_window(false, screen, screen, &[screen]));
+    }
+
+    #[test]
+    fn auto_hide_is_reasserted_when_a_fullscreen_window_is_still_detected() {
+        assert_eq!(auto_hide_action(true, false, Some(false)), AutoHideAction::Enable);
+        assert_eq!(auto_hide_action(true, true, Some(false)), AutoHideAction::Enable);
+    }
+
+    #[test]
+    fn original_auto_hide_setting_is_restored_after_fullscreen() {
+        assert_eq!(auto_hide_action(false, true, Some(false)), AutoHideAction::Restore(false));
+        assert_eq!(auto_hide_action(false, true, Some(true)), AutoHideAction::Keep);
+        assert_eq!(auto_hide_action(false, false, Some(false)), AutoHideAction::Keep);
     }
 
 }
