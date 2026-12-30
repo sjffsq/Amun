@@ -136,10 +136,7 @@ unsafe fn set_autohide(enabled: bool) -> bool {
 enum AutoHideAction { Keep, Enable, Restore(bool) }
 fn auto_hide_action(fullscreen: bool, enabled: bool, original: Option<bool>) -> AutoHideAction {
     if fullscreen {
-        // Re-submit the state even when it is already enabled. Explorer can
-        // leave the bar revealed while a taskbar click restores a window, and
-        // the repeated appbar request lets it settle back into auto-hide.
-        AutoHideAction::Enable
+        if enabled { AutoHideAction::Keep } else { AutoHideAction::Enable }
     } else {
         match original {
             Some(original) if enabled != original => AutoHideAction::Restore(original),
@@ -249,9 +246,8 @@ unsafe fn update_state() {
         if original.is_none() {
             AUTOHIDE_ORIGINAL = Some(enabled);
         }
-        // Reconcile on every scan. A minimize/restore cycle can happen between
-        // timer ticks, so relying on a false-to-true edge can leave auto-hide
-        // disabled indefinitely after the window has been restored.
+        // Reconcile on every scan so a missed minimize/restore transition
+        // cannot leave auto-hide disabled after the window is restored.
         if auto_hide_action(true, enabled, AUTOHIDE_ORIGINAL) == AutoHideAction::Enable {
             set_autohide(true);
         }
@@ -370,9 +366,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_hide_is_reasserted_when_a_fullscreen_window_is_still_detected() {
+    fn auto_hide_is_enabled_when_needed_and_not_reapplied_when_already_enabled() {
         assert_eq!(auto_hide_action(true, false, Some(false)), AutoHideAction::Enable);
-        assert_eq!(auto_hide_action(true, true, Some(false)), AutoHideAction::Enable);
+        assert_eq!(auto_hide_action(true, true, Some(false)), AutoHideAction::Keep);
     }
 
     #[test]
