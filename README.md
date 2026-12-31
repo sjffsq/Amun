@@ -6,6 +6,14 @@ Aume is a lightweight Windows utility that automatically hides the taskbar while
 
 Right-click the Aume tray icon and check “Start with Windows” to launch Aume when the current user signs in. This setting is off by default and requires no administrator privileges. Uncheck it to disable startup. Keep the executable in the same location after enabling startup, or enable it again from its new location after moving it.
 
+## v1.0.2
+
+- Defers enabling auto-hide while the pointer is over the taskbar.
+- Verifies that the taskbar retracts after the pointer leaves, with bounded recovery attempts if Explorer leaves it expanded.
+- Keeps the English interface and the optional “Start with Windows” setting.
+
+Download [Aume-v1.0.2.exe](https://github.com/sjffsq/Amun/releases/download/v1.0.2/Aume-v1.0.2.exe). Previous releases remain available.
+
 ## v1.0.1
 
 - All menus and application messages are in English.
