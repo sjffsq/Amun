@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case, non_camel_case_types)]
 
+mod startup;
+
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -121,11 +123,12 @@ const NIM_DELETE: DWORD = 2;
 static mut AUTOHIDE_ORIGINAL: Option<bool> = None;
 static mut TASKBAR_CREATED: u32 = 0;
 static mut APP_ICON: HICON = null_mut();
-static mut LAST_FOREGROUND: HWND = null_mut();
-static mut WAS_FULLSCREEN: bool = false;
 static mut REASSERT_PENDING: bool = false;
-static mut FOREGROUND_EVENT_PENDING: bool = false;
+static mut FOREGROUND_EVENT_ON_TASKBAR: bool = false;
+static mut LAST_FOREGROUND: HWND = null_mut();
+static mut NON_FULLSCREEN_SCANS: u8 = 0;
 static mut FOREGROUND_HOOK: HANDLE = null_mut();
+const RESTORE_AFTER_FALSE_SCANS: u8 = 2;
 
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() }
 
@@ -142,10 +145,11 @@ unsafe fn set_autohide(enabled: bool) -> bool {
     bar.hWnd = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
     if bar.hWnd.is_null() { return false; }
     bar.lParam = next as isize;
-    // ABM_SETSTATE always reports TRUE, so verify the configuration after the
-    // request instead of treating the return value as proof that it applied.
     SHAppBarMessage(ABM_SETSTATE, &mut bar);
     (current_state() & ABS_AUTOHIDE != 0) == enabled
+}
+unsafe fn request_autohide_recheck() {
+    set_autohide(true);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AutoHideAction { Keep, Enable, Restore(bool) }
@@ -161,13 +165,15 @@ fn auto_hide_action(fullscreen: bool, enabled: bool, original: Option<bool>) -> 
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReassertAction { Keep, DeferUntilCursorLeaves, Reassert }
-fn activation_changed(was_fullscreen: bool, foreground_changed: bool, event_pending: bool) -> bool {
-    event_pending || !was_fullscreen || foreground_changed
-}
-fn reassert_action(fullscreen: bool, activation_changed: bool, pending: bool, cursor_on_taskbar: bool) -> ReassertAction {
-    if !fullscreen { return ReassertAction::Keep; }
-    if !activation_changed && !pending { return ReassertAction::Keep; }
+fn reassert_action(taskbar_activation: bool, pending: bool, cursor_on_taskbar: bool) -> ReassertAction {
+    if !taskbar_activation && !pending { return ReassertAction::Keep; }
     if cursor_on_taskbar { ReassertAction::DeferUntilCursorLeaves } else { ReassertAction::Reassert }
+}
+fn next_nonfullscreen_scans(fullscreen: bool, previous: u8) -> u8 {
+    if fullscreen { 0 } else { previous.saturating_add(1) }
+}
+fn should_restore_after_scan(has_original: bool, misses: u8) -> bool {
+    has_original && misses >= RESTORE_AFTER_FALSE_SCANS
 }
 struct CursorTaskbarCheck { point: POINT, found: bool }
 unsafe extern "system" fn find_taskbar_under_cursor(hwnd: HWND, param: LPARAM) -> BOOL {
@@ -193,7 +199,9 @@ unsafe fn cursor_on_taskbar() -> bool {
 }
 unsafe extern "system" fn on_foreground_event(_hook: HANDLE, event: DWORD, _hwnd: HWND,
     _object: i32, _child: i32, _thread: DWORD, _time: DWORD) {
-    if event == EVENT_SYSTEM_FOREGROUND { FOREGROUND_EVENT_PENDING = true; }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        FOREGROUND_EVENT_ON_TASKBAR |= cursor_on_taskbar();
+    }
 }
 unsafe fn restore() {
     if let Some(original) = AUTOHIDE_ORIGINAL {
@@ -290,40 +298,46 @@ unsafe fn is_any_fullscreen() -> bool {
 }
 unsafe fn update_state() {
     let fullscreen = is_any_fullscreen();
+    let foreground = GetForegroundWindow();
+    let cursor_over_taskbar = (FOREGROUND_EVENT_ON_TASKBAR || REASSERT_PENDING || FOREGROUND_HOOK.is_null())
+        && cursor_on_taskbar();
+    let fallback_taskbar_activation = !LAST_FOREGROUND.is_null()
+        && foreground != LAST_FOREGROUND
+        && cursor_over_taskbar;
+    if fallback_taskbar_activation { FOREGROUND_EVENT_ON_TASKBAR = true; }
+    let taskbar_activation = FOREGROUND_EVENT_ON_TASKBAR || fallback_taskbar_activation;
+    LAST_FOREGROUND = foreground;
     let state = current_state();
     let enabled = state & ABS_AUTOHIDE != 0;
     let original = AUTOHIDE_ORIGINAL;
+    NON_FULLSCREEN_SCANS = next_nonfullscreen_scans(fullscreen, NON_FULLSCREEN_SCANS);
     if fullscreen {
+        NON_FULLSCREEN_SCANS = 0;
         if original.is_none() {
             AUTOHIDE_ORIGINAL = Some(enabled);
         }
-        // Reconcile the setting on every scan. Explorer can retain its
-        // expanded taskbar interaction state after a taskbar-button restore,
-        // even while ABM_GETSTATE reports that auto-hide is enabled.
         if auto_hide_action(true, enabled, AUTOHIDE_ORIGINAL) == AutoHideAction::Enable {
             set_autohide(true);
         }
-        let foreground = GetForegroundWindow();
-        let activation_changed = activation_changed(WAS_FULLSCREEN,
-            !LAST_FOREGROUND.is_null() && foreground != LAST_FOREGROUND,
-            FOREGROUND_EVENT_PENDING);
-        let check_cursor = activation_changed || REASSERT_PENDING;
-        match reassert_action(true, activation_changed, REASSERT_PENDING, check_cursor && cursor_on_taskbar()) {
+        let action = reassert_action(taskbar_activation, REASSERT_PENDING,
+            (taskbar_activation || REASSERT_PENDING) && cursor_over_taskbar);
+        match action {
             ReassertAction::Keep => {}
             ReassertAction::DeferUntilCursorLeaves => REASSERT_PENDING = true,
             ReassertAction::Reassert => {
-                REASSERT_PENDING = !set_autohide(true);
+                request_autohide_recheck();
+                REASSERT_PENDING = false;
             }
         }
-        LAST_FOREGROUND = foreground;
-        WAS_FULLSCREEN = true;
-        FOREGROUND_EVENT_PENDING = false;
-    } else {
+        FOREGROUND_EVENT_ON_TASKBAR = false;
+    } else if should_restore_after_scan(original.is_some(), NON_FULLSCREEN_SCANS) {
         restore();
         REASSERT_PENDING = false;
-        WAS_FULLSCREEN = false;
-        LAST_FOREGROUND = GetForegroundWindow();
-        FOREGROUND_EVENT_PENDING = false;
+        FOREGROUND_EVENT_ON_TASKBAR = false;
+        NON_FULLSCREEN_SCANS = 0;
+    } else if original.is_none() {
+        REASSERT_PENDING = false;
+        FOREGROUND_EVENT_ON_TASKBAR = false;
     }
 }
 unsafe fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -344,6 +358,11 @@ unsafe fn popup_menu(hwnd: HWND) {
     if menu.is_null() { return; }
     AppendMenuW(menu, 0x0001 | 0x0002, 0, wide("Aume 正在运行").as_ptr());
     AppendMenuW(menu, 0x0800, 0, null());
+    let startup_enabled = startup::is_enabled();
+    let startup_flags = match &startup_enabled { Ok(true) => 0x0008, Ok(false) => 0, Err(_) => 0x0001 };
+    let startup_label = if startup_enabled.is_err() { "开机自启（读取失败）" } else { "开机自启" };
+    AppendMenuW(menu, startup_flags, 2, wide(startup_label).as_ptr());
+    AppendMenuW(menu, 0x0800, 0, null());
     AppendMenuW(menu, 0, 1, wide("退出").as_ptr());
     let mut pt = POINT::default();
     GetCursorPos(&mut pt);
@@ -352,6 +371,14 @@ unsafe fn popup_menu(hwnd: HWND) {
     DestroyMenu(menu);
     PostMessageW(hwnd, 0, 0, 0);
     if choice == 1 { DestroyWindow(hwnd); }
+    if choice == 2 {
+        if let Ok(enabled) = startup_enabled {
+            if let Err(error) = startup::set_enabled(!enabled) {
+                let message = format!("无法保存开机自启设置。\n{error}");
+                MessageBoxW(hwnd, wide(&message).as_ptr(), wide("Aume").as_ptr(), 0x10);
+            }
+        }
+    }
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == TASKBAR_CREATED && TASKBAR_CREATED != 0 { add_icon(hwnd); return 0; }
@@ -396,14 +423,13 @@ fn main() {
         if hwnd.is_null() { CloseHandle(mutex); return; }
         TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         add_icon(hwnd);
-        // Foreground events catch a minimize/restore pair that can finish
-        // between the 500 ms window scans and leave both sampled states equal.
         FOREGROUND_HOOK = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
             null_mut(), Some(on_foreground_event), 0, 0, WINEVENT_SKIPOWNPROCESS);
         SetTimer(hwnd, 1, 500, null());
         update_state();
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        if !FOREGROUND_HOOK.is_null() { UnhookWinEvent(FOREGROUND_HOOK); }
         restore();
         CloseHandle(mutex);
     }
@@ -445,9 +471,26 @@ mod tests {
     }
 
     #[test]
-    fn auto_hide_is_enabled_when_needed_and_not_reapplied_when_already_enabled() {
+    fn auto_hide_is_enabled_only_when_the_current_setting_is_off() {
         assert_eq!(auto_hide_action(true, false, Some(false)), AutoHideAction::Enable);
         assert_eq!(auto_hide_action(true, true, Some(false)), AutoHideAction::Keep);
+    }
+
+    #[test]
+    fn only_taskbar_foreground_activations_request_a_reassertion() {
+        assert_eq!(reassert_action(false, false, false), ReassertAction::Keep);
+        assert_eq!(reassert_action(true, false, true), ReassertAction::DeferUntilCursorLeaves);
+        assert_eq!(reassert_action(true, false, false), ReassertAction::Reassert);
+        assert_eq!(reassert_action(false, true, true), ReassertAction::DeferUntilCursorLeaves);
+        assert_eq!(reassert_action(false, true, false), ReassertAction::Reassert);
+    }
+
+    #[test]
+    fn one_false_scan_does_not_restore_the_saved_taskbar_setting() {
+        assert_eq!(next_nonfullscreen_scans(false, 0), 1);
+        assert!(!should_restore_after_scan(true, 1));
+        assert!(should_restore_after_scan(true, 2));
+        assert_eq!(next_nonfullscreen_scans(true, 1), 0);
     }
 
     #[test]
@@ -455,40 +498,6 @@ mod tests {
         assert_eq!(auto_hide_action(false, true, Some(false)), AutoHideAction::Restore(false));
         assert_eq!(auto_hide_action(false, true, Some(true)), AutoHideAction::Keep);
         assert_eq!(auto_hide_action(false, false, Some(false)), AutoHideAction::Keep);
-    }
-
-    #[test]
-    fn taskbar_restore_reasserts_auto_hide_after_cursor_leaves() {
-        assert_eq!(
-            reassert_action(true, true, false, true),
-            ReassertAction::DeferUntilCursorLeaves
-        );
-        assert_eq!(
-            reassert_action(true, false, true, true),
-            ReassertAction::DeferUntilCursorLeaves
-        );
-        assert_eq!(
-            reassert_action(true, false, true, false),
-            ReassertAction::Reassert
-        );
-        assert_eq!(
-            reassert_action(true, false, false, false),
-            ReassertAction::Keep
-        );
-    }
-
-    #[test]
-    fn reassert_is_cleared_when_no_large_window_remains() {
-        assert_eq!(
-            reassert_action(false, false, true, false),
-            ReassertAction::Keep
-        );
-    }
-
-    #[test]
-    fn foreground_event_catches_same_window_restore_between_scans() {
-        assert!(!activation_changed(true, false, false));
-        assert!(activation_changed(true, false, true));
     }
 
 }
