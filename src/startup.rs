@@ -96,6 +96,53 @@ mod tests {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOverridePredefKey(key: HKEY, replacement: HKEY) -> i32;
+        fn RegDeleteTreeW(key: HKEY, subkey: *const u16) -> i32;
+    }
+
+    struct TestRegistryRoot { key: RegistryKey, path: Vec<u16> }
+
+    impl TestRegistryRoot {
+        fn create() -> Self {
+            let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = wide(&format!("Software\\AumeTests-{}-{timestamp}", std::process::id()));
+            let mut handle = null_mut();
+            let status = unsafe {
+                RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, null_mut(),
+                    0, 0xf003f, null(), &mut handle, null_mut())
+            };
+            check_status(status).unwrap();
+            let root = Self { key: RegistryKey(handle), path };
+            check_status(unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, root.key.0) }).unwrap();
+            root
+        }
+    }
+
+    impl Drop for TestRegistryRoot {
+        fn drop(&mut self) {
+            unsafe {
+                RegOverridePredefKey(HKEY_CURRENT_USER, null_mut());
+                RegDeleteTreeW(HKEY_CURRENT_USER, self.path.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_setting_round_trips_in_an_isolated_registry_root() {
+        let _root = TestRegistryRoot::create();
+        assert!(!is_enabled().unwrap());
+        set_enabled(false).unwrap();
+        set_enabled(true).unwrap();
+        assert!(is_enabled().unwrap());
+        set_enabled(true).unwrap();
+        assert!(is_enabled().unwrap());
+        set_enabled(false).unwrap();
+        assert!(!is_enabled().unwrap());
+        set_enabled(false).unwrap();
+    }
+
     #[test]
     fn startup_command_is_quoted_and_null_terminated() {
         assert_eq!(startup_command(Path::new(r"C:\Apps\Aume.exe")), wide(r#""C:\Apps\Aume.exe""#));

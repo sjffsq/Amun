@@ -132,6 +132,13 @@ const RESTORE_AFTER_FALSE_SCANS: u8 = 2;
 
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() }
 
+fn startup_error_message(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("Failed to save the startup setting (Windows error {code})."),
+        None => "Failed to save the startup setting.".to_string(),
+    }
+}
+
 unsafe fn current_state() -> usize {
     let mut bar: APPBARDATA = zeroed();
     bar.cbSize = size_of::<APPBARDATA>() as u32;
@@ -356,14 +363,14 @@ unsafe fn add_icon(hwnd: HWND) { let mut data = notify_data(hwnd); Shell_NotifyI
 unsafe fn popup_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     if menu.is_null() { return; }
-    AppendMenuW(menu, 0x0001 | 0x0002, 0, wide("Aume 正在运行").as_ptr());
+    AppendMenuW(menu, 0x0001 | 0x0002, 0, wide("Aume is running").as_ptr());
     AppendMenuW(menu, 0x0800, 0, null());
     let startup_enabled = startup::is_enabled();
     let startup_flags = match &startup_enabled { Ok(true) => 0x0008, Ok(false) => 0, Err(_) => 0x0001 };
-    let startup_label = if startup_enabled.is_err() { "开机自启（读取失败）" } else { "开机自启" };
+    let startup_label = if startup_enabled.is_err() { "Start with Windows (read error)" } else { "Start with Windows" };
     AppendMenuW(menu, startup_flags, 2, wide(startup_label).as_ptr());
     AppendMenuW(menu, 0x0800, 0, null());
-    AppendMenuW(menu, 0, 1, wide("退出").as_ptr());
+    AppendMenuW(menu, 0, 1, wide("Exit").as_ptr());
     let mut pt = POINT::default();
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
@@ -374,7 +381,7 @@ unsafe fn popup_menu(hwnd: HWND) {
     if choice == 2 {
         if let Ok(enabled) = startup_enabled {
             if let Err(error) = startup::set_enabled(!enabled) {
-                let message = format!("无法保存开机自启设置。\n{error}");
+                let message = startup_error_message(&error);
                 MessageBoxW(hwnd, wide(&message).as_ptr(), wide("Aume").as_ptr(), 0x10);
             }
         }
@@ -407,7 +414,7 @@ fn main() {
         let mutex = CreateMutexW(null(), 0, wide("Local\\Aume.TaskbarAutoHide.Singleton").as_ptr());
         if mutex.is_null() { return; }
         if GetLastError() == 183 {
-            MessageBoxW(null_mut(), wide("Aume 已在运行。请在系统托盘中找到图标，右键可退出。").as_ptr(), wide("Aume").as_ptr(), 0x40);
+            MessageBoxW(null_mut(), wide("Aume is already running. Right-click its system tray icon to exit.").as_ptr(), wide("Aume").as_ptr(), 0x40);
             CloseHandle(mutex);
             return;
         }
@@ -440,6 +447,14 @@ fn main() {
 mod tests {
     use super::*;
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT { RECT { left, top, right, bottom } }
+    #[test]
+    fn startup_error_messages_remain_in_english() {
+        let error = std::io::Error::from_raw_os_error(5);
+        assert_eq!(startup_error_message(&error), "Failed to save the startup setting (Windows error 5).");
+        let error = std::io::Error::new(std::io::ErrorKind::Other, "localized system message");
+        assert_eq!(startup_error_message(&error), "Failed to save the startup setting.");
+    }
+
     #[test]
     fn covered_by_multiple_rectangles() {
         let screen = rect(0, 0, 1920, 1080);
